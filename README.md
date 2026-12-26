@@ -81,6 +81,7 @@ The harness also writes `<workdir>/scene-report.md`: the object table the model 
 
 - **System prompt length.** The relay answers HTTP 503 when the system prompt is longer than about 700 characters and tools are attached. Keep `SYS` short; put details in the goal.
 - **Random 503.** The relay also returns 503 at random. `call()` retries 10 times with a 3 s to 20 s backoff.
+- **Shelf models.** `shelf pull` on an innerscene (`isrc:`) id gets the real viewer GLB (textured, tens of thousands of tris); Shelf's `/api/download` mirrors it instead of InnerScene's placeholder slab. So pull Shelf models first and model only the gaps.
 - **External files.** To model from a file outside the work directory, copy it into the work directory first.
 - **Baku paths.** `ba script file.js --root .` makes relative paths in the script work from the work directory. Without `--root .`, use a path relative to the cwd inside the script.
 - **UDP is not restricted** by Landlock; only TCP connect/bind is. DNS lookups still work, nothing else.
