@@ -322,7 +322,7 @@ def report(workdir, before, final, steps, model, goal, cmds, total_secs):
         lines.append(f"  {size:>10}  {os.path.join(workdir, rel)}")
     claimed = "DONE" in (final or "").upper()
     changed_set = {r for r, _ in changed}
-    blend_ok = any(r.lower().endswith(".blend") for r in changed_set)
+    blend_ok = any(r.lower().endswith((".blend", ".glb", ".gltf", ".fbx", ".obj")) for r in changed_set)
     renders = [r for r in changed_set if os.path.splitext(r)[1].lower() in RENDER_EXTS]
     objects = []
     scene_json = os.path.join(workdir, "scene.json")
@@ -338,7 +338,7 @@ def report(workdir, before, final, steps, model, goal, cmds, total_secs):
     polys = sum(int(o.get("tris") or 0) for o in objects if str(o.get("tris", "")).isdigit())
     ok = claimed
     if claimed and not blend_ok:
-        lines.append("WARNING: no .blend was written")
+        lines.append("WARNING: no model file (.blend/.glb) was written")
         ok = False
     if claimed and not renders:
         lines.append("WARNING: no render image was written")
@@ -405,6 +405,29 @@ def report(workdir, before, final, steps, model, goal, cmds, total_secs):
     return 0 if ok else 2
 
 
+SYS_BOB = (
+    "3D modelling agent on Linux. Use `run`: one command per call, no pipes, no redirects, "
+    "cwd paths only. CLIs: bob (`bob spec`, `bob eval`/`bob render`; script = parts + "
+    "materials + camera + render), sculta (`sculta spec`), python3, ls, cat, head, mkdir, "
+    "cp, mv. The work dir is the only readable and writable path. Verify outputs, reply DONE."
+)
+
+CONTRACT_BOB = (
+    "Standing contract for every job (sculta + bob stack, no Blender): "
+    "1. Write plan.md first: each object and size, parts, materials, camera. "
+    "2. Neither sculta nor bob can import GLB/glTF, so shelf models cannot be used — "
+    "model every object with bob/sculta scripts (`bob spec`, `bob spec materials`, "
+    "`bob spec scene`, `sculta spec`). "
+    "3. Render a PERSPECTIVE camera view, not isometric: "\
+    "camera(at=(..,..),look=(..,..),fov=40) + render(size=(1280,960),spp=64), then "
+    "`bob eval --scene --render out/render.png --out scene.glb model.bob`. "
+    "4. Deliver scene.glb (editable scene, all parts) and out/render.png, both verified "
+    "(open the PNG or check its size). "
+    "5. Write scene.json: JSON list of {name, source: \"modeled\", verts, tris, materials} "
+    "per part — get counts from `bob eval --json`/`--full` output, do not guess."
+)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("goal")
@@ -412,6 +435,7 @@ def main():
     ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--tools", default=",".join(DEFAULT_TOOLS))
+    ap.add_argument("--stack", choices=["ba", "bob"], default="ba")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     workdir = os.path.abspath(a.dir)
@@ -421,12 +445,16 @@ def main():
         sys.exit("landlock unavailable on this kernel; refusing to run unsandboxed")
     if abi < 4:
         sys.exit("landlock ABI < 4: no TCP restriction, refusing to run")
+    if a.stack == "bob":
+        a.tools = "bob,sculta,python3,ls,cat,mkdir,cp,mv,head"
     allowed = [t.strip() for t in a.tools.split(",") if t.strip()]
     ssh_t0 = time.time()
     cmds = []
     before = snapshot(workdir)
-    msgs = [{"role": "system", "content": SYS},
-            {"role": "user", "content": CONTRACT},
+    contract = CONTRACT_BOB if a.stack == "bob" else CONTRACT
+    sysmsg = SYS if a.stack == "ba" else SYS_BOB
+    msgs = [{"role": "system", "content": sysmsg},
+            {"role": "user", "content": contract},
             {"role": "user", "content": a.goal}]
     final = ""
     steps = 0
