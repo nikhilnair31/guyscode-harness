@@ -97,17 +97,17 @@ The harness also writes `<workdir>/scene-report.md`: the object table the model 
 MIT
 
 
-## Shelfwright pipeline (Shelf-first)
+## Propshop pipeline (Shelf-first)
 
-`~/.local/bin/shelfwright "goal" --dir DIR [--stage list|search|pick|fetch|all]`
+`~/.local/bin/propshop "goal" --dir DIR [--rounds 3]`
 
-Layered build where the relay model only makes three creative calls:
+The relay model makes four small judgement calls; everything between is code.
 
-1. **list** — goal -> JSON shopping list (`name`, `query`, `place` = `floor` / `on:<item>` / `front:<item>`, `size_m`, `note`) -> `shopping.json`.
+1. **list** — goal -> JSON shopping list (`name`, `query`, `place` = `floor` / `on:<item>` / `front:<item>`, `slot` = center/left/right/back-*/front-*, `size_m`, `note`) -> `shopping.json`.
 2. **search** — harness queries Shelf (`/api/find`, kind=model), keeps ids whose file is `.glb`/`.gltf`, grabs `/api/thumb` previews.
-3. **pick** — previews are sent back to the relay model as images; it returns the index it wants (or `"model"` when nothing fits).
-4. **fetch** — harness downloads picks (`/api/download`), converts `.gltf` packs to a single `.glb` with `npx @gltf-transform/cli copy` (zips are flattened first).
-5. **gaps** — only for `"model"` items: a short relay loop writes a bob script, harness then runs `bob eval --out assets/<name>.glb` itself.
-6. **build** — deterministic: glb bounding boxes (glTF Y-up converted to Z-up), placement math (`at`), generated `assemble.js` imports every asset into ba and adds floor/lights/perspective camera, `ba session.save` -> `scene.blend`, Cycles CPU -> `out/render.png`, plus `scene.json` and `scene-report.md`.
+3. **pick** — ALL candidates for every item go to the relay model in ONE call as images; it returns a visually cohesive set (`{"picks": {name: index | "model"}}`).
+4. **fetch** — harness downloads picks (`/api/download`), converts `.gltf` packs to a single `.glb` with `npx @gltf-transform/cli copy`.
+5. **gaps** — only for `"model"` items: a short relay loop writes a bob script (one plain command per call, no pipes); harness runs `bob eval --out assets/<name>.glb` itself if needed.
+6. **build + refine** — deterministic: glb bounding boxes (glTF Y-up -> Z-up), slot placement on parent top faces, generated `assemble.js` (imports each asset under a parent empty, rotation about Z, floor, 3 area lights, perspective camera), `ba session.save` -> `scene.blend`, Cycles CPU -> `out/render.png`, `scene.json`, `scene-report.md`. Then the relay model looks at the render plus object stats and returns JSON deltas (`fixes`: dx/dy/dz/rot per object, optional `camera` az/el/mult) — rebuild and repeat, up to `--rounds` (3) times, `refine.log` records each round.
 
-`--stack bob` on `guysc` runs the older one-shot sculta+bob contract instead (no Shelf, no .blend).
+`--stack bob` on `guysc` is the older one-shot sculta+bob contract (no Shelf, no .blend).

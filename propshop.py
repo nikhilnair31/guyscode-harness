@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Shelfwright — layered, Shelf-first scene pipeline.
+"""Propshop — layered, Shelf-first scene pipeline.
 
 Goal -> relay model writes a shopping list -> harness searches Shelf -> previews
 are sent back to the model to pick (it sees the thumbnails) -> harness pulls and
 places the chosen models -> the model only models what Shelf lacks -> render ->
 scene.blend.  Only three places need the model; everything between is code.
 
-usage: shelfwright "goal" [--dir DIR] [--steps 40] [--model gpt-6.3-astra]
-                      [--stage list|search|pick|fetch|build|all]
+usage: propshop "goal" [--dir DIR] [--rounds 3] [--model gpt-6.3-astra]
 """
-import argparse, base64, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, base64, hashlib, json, math, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
 
 SHELF = "http://127.0.0.1:8041"
 BASE = "https://api.guyscode.com/v1"
@@ -80,10 +79,14 @@ def json_block(text):
 
 
 # ------------------------------------------------------------------ stage 1: list
+SLOTS = ["center", "left", "right", "back-center", "back-left", "back-right",
+         "front-center", "front-left", "front-right"]
+
 LIST_SYS = (
     "You plan 3D scenes. Reply with ONLY a JSON array. Each entry: "
     '{"name": short_slug, "query": "2-4 word Shelf search query", "count": 1, '
     '"place": "floor" | "on:<other name>" | "front:<other name>", '
+    '"slot": one of ' + ", ".join(SLOTS) + ", "
     '"size_m": [x, y, z] or null, "note": "one line: look, colours, style"}'
 )
 
@@ -166,10 +169,11 @@ def stage_search(items, workdir, cache):
 
 # ------------------------------------------------------------------ stage 3: pick
 PICK_SYS = (
-    "You pick assets for a 3D scene from preview images. Answer ONLY with JSON: "
-    '{"pick": <0-based index>} or {"pick": "model"} when none of them fit the item. '
-    "Prefer a clean, modern, photoreal asset that matches the scene's style, and drop "
-    ".b3d/.skp sources. Judge from the pictures."
+    "You pick 3D assets for one scene from candidate preview images. You see every item's "
+    "candidates together: choose a visually COHESIVE set (same era, same material family, same "
+    "colour palette, similar realism; no clash of art style). Answer ONLY with JSON: "
+    '{"picks": {"<item name>": <0-based index> | "model"}} — "model" only when no candidate fits. '
+    "Prefer the set that looks like it belongs in one room."
 )
 
 
@@ -179,32 +183,38 @@ def _img_b64(workdir, rel):
 
 
 def stage_pick(items, workdir, model, scene_notes):
-    for it in items:
-        cands = it.get("cands") or []
-        if it.get("pick") or not cands:
-            it["pick"] = it.get("pick") or "model"
-            continue
-        content = [{"type": "text", "text":
-                    f"Scene: {scene_notes}\nItem: {it['name']} (search: {it['query']})"
-                    + (f" size: {it['size_m']} m" if it.get("size_m") else "")
-                    + f". note: {it.get('note', '')}\nCandidates:"}]
-        for i, c in enumerate(cands):
-            content.append({"type": "text",
-                            "text": f"[{i}] {c['name']} ({c['id']}, {c['source']}, q={c.get('quality')})"})
+    """One call: the relay model sees every item's candidates at once and picks a cohesive set."""
+    todo = [it for it in items if (it.get("cands") or []) and not it.get("pick")]
+    if not todo:
+        return items
+    content = [{"type": "text", "text":
+                f"Scene goal: {scene_notes}\nPick one candidate per item. Keep the set visually cohesive."}]
+    for it in todo:
+        content.append({"type": "text", "text":
+                        f"\nITEM {it['name']} (search: {it['query']}"
+                        + (f", size {it['size_m']} m" if it.get("size_m") else "")
+                        + f"): {it.get('note', '')}"})
+        for i, c in enumerate(it["cands"]):
+            content.append({"type": "text", "text": f"  [{i}] {c['id']} — {c['name']} ({c['source']})"})
             if c.get("preview"):
                 content.append({"type": "image_url", "image_url": {"url": _img_b64(workdir, c["preview"])}})
-        try:
-            ans = json_block(reply_text([{"role": "system", "content": PICK_SYS},
-                                         {"role": "user", "content": content}], model=model))
-            p = ans.get("pick")
-            if isinstance(p, int) and 0 <= p < len(cands):
-                it["pick"] = cands[p]["id"]
-                it["pick_name"] = cands[p]["name"]
-            else:
-                it["pick"] = "model"
-        except Exception as e:
+    picks = {}
+    try:
+        ans = json_block(reply_text([{"role": "system", "content": PICK_SYS},
+                                     {"role": "user", "content": content}], model=model, max_tokens=1200))
+        picks = ans.get("picks") or {}
+    except Exception as e:
+        print("[pick] joint pick failed:", e)
+    for it in items:
+        cands = it.get("cands") or []
+        if it.get("pick"):
+            continue
+        p = picks.get(it["name"], picks.get(it["name"].replace("_", " ")))
+        if isinstance(p, int) and 0 <= p < len(cands):
+            it["pick"] = cands[p]["id"]
+            it["pick_name"] = cands[p]["name"]
+        else:
             it["pick"] = "model"
-            it["pick_error"] = str(e)
     json.dump(items, open(os.path.join(workdir, "shopping.json"), "w"), indent=2)
     return items
 
@@ -285,21 +295,27 @@ def stage_fetch(items, workdir):
 
 # ------------------------------------------------------------------ stage 5: gaps
 GAP_SYS = (
-    "You are a 3D modeller writing a Bob-Pipe script (Z up, metres, degrees). Read `bob spec`, "
-    "`bob spec materials`, `bob spec scene` via the run tool. Model the asked object at the "
-    "Model the asked object at the origin, at REAL size in metres (a mouse is about 0.06 x 0.11 x 0.04 m), "
-    "sitting on z=0, with materials, and export it with "
-    "`bob eval --out assets/<name>.glb <name>.bob`. No camera or render needed. Reply DONE."
+    "You are a 3D modeller writing a Bob-Pipe script (Z up, metres, degrees, no camera needed). "
+    "Cheat sheet: `name = box(sx,sy,sz) | cyl(r,h,z0=) | sphere(r) | cone(r0,r1,h)`; combine with "
+    "`+` (add), `-` (cut), `bevel(vertical,w)`, `smooth(angle=35)`; place with `at=(x,y,z)` or "
+    "`z0=`, `rot=(rx,ry,rz)`; materials `mat(\"wood\"|\"plastic\"|\"ceramic\"|\"steel\"|\"fabric\"|"
+    "\"glass\"|\"rubber\")`; `[e for e in xs]` repeats; the last part is what exports. Write the "
+    "script to the EXACT .bob filename named in the ask, then run "
+    "`bob eval --out assets/<name>.glb <name>.bob`. ONE plain command per call: no pipes, no "
+    "semicolons, no redirects. Real size in metres. Reply DONE when the .glb exists."
 )
 
 
 def _run(cmd, cwd, allowed, timeout=300):
-    argv = cmd.split()
+    import shlex
+    if any(ch in cmd for ch in "|;&><`"):
+        return "REFUSED: no pipes, redirects or chains; send one plain command per call. [exit 2]", 2
+    argv = shlex.split(cmd)
     p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     return (p.stdout or "") + (p.stderr or ""), p.returncode
 
 
-def stage_gaps(items, workdir, model, max_steps=8):
+def stage_gaps(items, workdir, model, max_steps=12):
     """The relay model writes bob scripts only for the objects Shelf lacks."""
     tools = [{"type": "function", "function": {
         "name": "run", "description": "Run one command in the work directory.",
@@ -416,15 +432,16 @@ def glb_stats(path):
 
 
 def stage_layout(items, workdir):
-    """Deterministic placement: each asset sits on the floor or on its parent's top face."""
-    by_name = {slug(it["name"]): it for it in items}
+    """Deterministic placement. Each item gets a world target (bbox-centre xy, bottom z) and a
+    Z rotation; siblings sharing a parent's top face are spread along x."""
+    for i, it in enumerate(items):
+        it["idx"] = i
     boxes = {}
     for it in items:
-        it["idx"] = items.index(it)
         if it.get("asset"):
             lo, hi = glb_bbox(os.path.join(workdir, it["asset"]))
             size = it.get("size_m")
-            if size:
+            if size and it.get("status") in ("modeled", "model"):
                 got = max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
                 want = max(size)
                 if got > want * 3 or got < want * 0.25:
@@ -432,66 +449,89 @@ def stage_layout(items, workdir):
                     it["scale_problem"] = f"model is {got:.2f} m vs {want:.2f} m asked"
                     continue
             it["bbox"] = [list(lo), list(hi)]
+            it.setdefault("rot", 0.0)
             boxes[slug(it["name"])] = it
-    placed = {}
 
-    def place(it, depth=0):
-        if it["name"] in placed or depth > 6:
-            return placed.get(it["name"], (0, 0, 0))
+    def resolve(it, depth=0):
+        if it.get("target") is not None:
+            return it["target"]
         lo, hi = it["bbox"]
-        place_txt = (it.get("place") or "floor").strip()
-        kind, _, ref = place_txt.partition(":")
+        kind, _, ref = (it.get("place") or "floor").strip().partition(":")
         ref = slug(ref.strip()) if ref else ""
-        if kind in ("on", "front") and ref in boxes:
-            plo, phi = boxes[ref]["bbox"]
-            place(boxes[ref], depth + 1)
+        if kind in ("on", "front") and ref in boxes and depth < 6:
+            parent = boxes[ref]
+            resolve(parent, depth + 1)
+            plo, phi = parent["bbox"]
+            ptx, pty, ptz = parent["target"]
+            pcx, pcy = ptx, pty
+            pw, pd = phi[0] - plo[0], phi[1] - plo[1]
+            slot = (it.get("slot") or "center").lower()
+            fx = {"left": -0.42, "front-left": -0.30, "back-left": -0.30,
+                  "right": 0.42, "front-right": 0.30, "back-right": 0.30}.get(slot, 0.0)
+            fy = {"back-center": 0.26, "back-left": 0.26, "back-right": 0.26,
+                  "front-center": -0.26, "front-left": -0.26, "front-right": -0.26}.get(slot, 0.0)
             if kind == "on":
-                tx = (plo[0] + phi[0]) / 2 - (lo[0] + hi[0]) / 2
-                ty = (plo[1] + phi[1]) / 2 - (lo[1] + hi[1]) / 2
-                tz = phi[2] - lo[2]
-            else:  # in front: on the floor, past the parent's -y face
-                tx = (plo[0] + phi[0]) / 2 - (phi[0] - plo[0]) * 0.55 - (lo[0] + hi[0]) / 2
-                ty = plo[1] - 0.06 - (hi[1] - lo[1]) / 2 - (lo[1] + hi[1]) / 2
-                tz = -lo[2]
+                it["target"] = [pcx + pw * fx, pcy + pd * fy, ptz + (phi[2] - plo[2])]
+            else:
+                it["target"] = [pcx - pw * 0.55, pcy - pd / 2 - 0.06 - (hi[1] - lo[1]) / 2, 0.0]
         else:
-            tx = -(lo[0] + hi[0]) / 2
-            ty = -(lo[1] + hi[1]) / 2
-            tz = -lo[2]
-        placed[it["name"]] = (tx, ty, tz)
-        return placed[it["name"]]
+            it["target"] = [0.0, 0.0, 0.0]
+        return it["target"]
 
     for it in items:
         if it.get("bbox"):
-            place(it)
-    # spread siblings that share the same parent's top face along x, left to right
+            resolve(it)
+
+    # spread siblings on the same parent's top face along x
     groups = {}
     for it in items:
         if it.get("bbox") and (it.get("place") or "").startswith("on:"):
             groups.setdefault(slug(it["place"].partition(":")[2]), []).append(it)
     for _parent, kids in groups.items():
-        kids.sort(key=lambda k: (k.get("size_m") or [0])[0], reverse=True)
+        if any((k.get("slot") or "").strip() for k in kids):
+            continue  # explicit slots win over the automatic left-to-right spread
+        kids.sort(key=lambda k: (k["bbox"][1][0] - k["bbox"][0][0]), reverse=True)
         total = sum(k["bbox"][1][0] - k["bbox"][0][0] for k in kids) + 0.04 * (len(kids) - 1)
         cur = -total / 2
         for k in kids:
             w = k["bbox"][1][0] - k["bbox"][0][0]
-            cx_item = (k["bbox"][0][0] + k["bbox"][1][0]) / 2
-            tx, ty, tz = placed[k["name"]]
-            placed[k["name"]] = (cur + w / 2 - cx_item, ty, tz)
+            tx, ty, tz = k["target"]
+            k["target"] = [cur + w / 2, ty, tz]
             cur += w + 0.04
+
     layout = []
     for it in items:
-        if it.get("bbox"):
-            it["at"] = list(placed[it["name"]])
-            layout.append({"name": it["name"], "asset": it["asset"], "at": it["at"],
-                           "source": it["status"], "shelf_id": it.get("pick") if it["status"] == "shelf" else None})
+        if not it.get("bbox"):
+            continue
+        lo, hi = it["bbox"]
+        cx, cy = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2
+        th = math.radians(it.get("rot") or 0)
+        rx = math.cos(th) * cx - math.sin(th) * cy
+        ry = math.sin(th) * cx + math.cos(th) * cy
+        tx, ty, tz = it["target"]
+        it["loc"] = [tx - rx, ty - ry, tz - lo[2]]
+        layout.append({"name": it["name"], "asset": it["asset"], "loc": it["loc"],
+                       "rot": it.get("rot") or 0.0, "target": it["target"],
+                       "source": it["status"],
+                       "shelf_id": it.get("pick") if it["status"] == "shelf" else None})
     json.dump(layout, open(os.path.join(workdir, "layout.json"), "w"), indent=2)
     return layout
 
 
-# --------------------------------------------------------------- stage 6: build
+def _camera_at(frame, cam):
+    """Perspective camera position from frame bounds + {az, el, mult} degrees."""
+    c = math.radians(cam["az"])
+    e = math.radians(cam["el"])
+    dist = frame["radius"] * cam["mult"]
+    d = (math.cos(e) * math.cos(c), -math.cos(e) * math.sin(c), math.sin(e))
+    look = [frame["cx"], frame["cy"], frame["zmid"]]
+    at = [look[0] + dist * d[0], look[1] + dist * d[1], look[2] + dist * d[2]]
+    return at, [round(v, 3) for v in at], [round(v, 3) for v in look]
+
+
 ASSEMBLE_JS = r"""
 const ASSETS = __ASSETS__;
-const FRAME = __FRAME__;
+const CAM = __CAM__;
 
 function newObjects(fn) {
   const before = new Set(Array.from(bpy.data.objects).map(o => o.name));
@@ -501,20 +541,24 @@ function newObjects(fn) {
 
 for (const a of ASSETS) {
   const added = newObjects(() => bpy.ops.import_scene.gltf({filepath: a.asset}));
+  const emp = D.objects.new("item_" + a.name, null);
+  C.collection.objects.link(emp);
   for (const n of added) {
-    const o = bpy.data.objects[n];
+    const o = D.objects[n];
     if (o.parent === null) {
-      o.location.x += a.at[0];
-      o.location.y += a.at[1];
-      o.location.z += a.at[2];
+      const mw = o.matrix_world.copy();
+      o.parent = emp;
+      o.matrix_world = mw;
     }
   }
+  emp.rotation_euler.z = (a.rot || 0) * Math.PI / 180;
+  emp.location = a.loc;
 }
 
 // floor
+const z0 = CAM.zmin;
 const gm = D.meshes.new("floor");
-gm.from_pydata([[-8, -8, FRAME.zmin], [8, -8, FRAME.zmin], [8, 8, FRAME.zmin], [-8, 8, FRAME.zmin]],
-               [], [[0, 1, 2, 3]]);
+gm.from_pydata([[-9, -9, z0], [9, -9, z0], [9, 9, z0], [-9, 9, z0]], [], [[0, 1, 2, 3]]);
 const go = D.objects.new("floor", gm);
 C.collection.objects.link(go);
 const gmat = D.materials.new("studio_floor");
@@ -525,9 +569,9 @@ gm.materials.append(gmat);
 
 // lights
 const LIGHTS = [
-  {name: "key", at: [FRAME.cx + 2.6, FRAME.cy - 2.8, FRAME.zmax + 2.4], power: 900, size: 2.2},
-  {name: "fill", at: [FRAME.cx - 3.2, FRAME.cy - 1.6, FRAME.zmax + 1.2], power: 320, size: 3.0},
-  {name: "rim", at: [FRAME.cx - 0.8, FRAME.cy + 3.0, FRAME.zmax + 2.0], power: 500, size: 1.8},
+  {name: "key", at: [CAM.look[0] + 2.6, CAM.look[1] - 2.8, CAM.zmax + 2.4], power: 900, size: 2.2},
+  {name: "fill", at: [CAM.look[0] - 3.2, CAM.look[1] - 1.6, CAM.zmax + 1.2], power: 320, size: 3.0},
+  {name: "rim", at: [CAM.look[0] - 0.8, CAM.look[1] + 3.0, CAM.zmax + 2.0], power: 500, size: 1.8},
 ];
 for (const L of LIGHTS) {
   const ld = D.lights.new(L.name, "AREA");
@@ -536,7 +580,7 @@ for (const L of LIGHTS) {
   const lo = D.objects.new(L.name, ld);
   C.collection.objects.link(lo);
   lo.location = L.at;
-  const d = new Vector([FRAME.cx, FRAME.cy, (FRAME.zmin + FRAME.zmax) / 2]).sub(new Vector(L.at));
+  const d = new Vector(CAM.look).sub(new Vector(L.at));
   lo.rotation_mode = "QUATERNION";
   lo.rotation_quaternion = d.to_track_quat("-Z", "Y");
 }
@@ -548,14 +592,13 @@ w.use_nodes = true;
 w.node_tree.nodes["Background"].inputs[0].default_value = [0.055, 0.06, 0.07, 1];
 w.node_tree.nodes["Background"].inputs[1].default_value = 1.0;
 
-// camera (perspective, three-quarter view)
+// camera (perspective)
 const cd = D.cameras.new("Camera");
-cd.lens = 35;
+cd.lens = CAM.lens;
 const co = D.objects.new("Camera", cd);
 C.collection.objects.link(co);
-const dist = FRAME.radius * 2.05;
-co.location = [FRAME.cx + dist * 0.62, FRAME.cy - dist * 0.90, (FRAME.zmin + FRAME.zmax) / 2 + dist * 0.42];
-const look = new Vector([FRAME.cx, FRAME.cy, (FRAME.zmin + FRAME.zmax) / 2]).sub(new Vector(co.location));
+co.location = CAM.at;
+const look = new Vector(CAM.look).sub(new Vector(CAM.at));
 co.rotation_mode = "QUATERNION";
 co.rotation_quaternion = look.to_track_quat("-Z", "Y");
 C.scene.camera = co;
@@ -573,54 +616,57 @@ return {objects: Array.from(bpy.data.objects).length};
 """
 
 
-def stage_build(items, workdir):
+def stage_build(items, workdir, cam):
     layout = stage_layout(items, workdir)
     xs, ys, zs = [], [], []
     for it in items:
-        if it.get("bbox") and it.get("at"):
-            (lo, hi), at = it["bbox"], it["at"]
-            xs += [lo[0] + at[0], hi[0] + at[0]]
-            ys += [lo[1] + at[1], hi[1] + at[1]]
-            zs += [lo[2] + at[2], hi[2] + at[2]]
+        if it.get("bbox") and it.get("target"):
+            (lo, hi), t = it["bbox"], it["target"]
+            w, d = hi[0] - lo[0], hi[1] - lo[1]
+            th = math.radians(it.get("rot") or 0)
+            span = abs(w * math.cos(th)) + abs(d * math.sin(th))
+            span2 = abs(w * math.sin(th)) + abs(d * math.cos(th))
+            xs += [t[0] - span / 2, t[0] + span / 2]
+            ys += [t[1] - span2 / 2, t[1] + span2 / 2]
+            zs += [t[2], t[2] + (hi[2] - lo[2])]
     if not xs:
         raise SystemExit("nothing to assemble")
-    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
-    zmin, zmax = min(zs), max(zs)
-    radius = max(max(xs) - min(xs), max(ys) - min(ys), (zmax - zmin) * 1.6) / 2
-    frame = {"cx": round(cx, 3), "cy": round(cy, 3), "zmin": round(zmin, 3),
-             "zmax": round(zmax, 3), "radius": round(radius, 3)}
+    frame = {"cx": round((min(xs) + max(xs)) / 2, 3), "cy": round((min(ys) + max(ys)) / 2, 3),
+             "zmin": round(min(zs), 3), "zmax": round(max(zs), 3), "zmid": round((min(zs) + max(zs)) / 2, 3),
+             "radius": round(max(max(xs) - min(xs), max(ys) - min(ys), (max(zs) - min(zs)) * 1.6) / 2, 3)}
+    cam_at, at, look = _camera_at(frame, cam)
+    cam_args = dict(frame, at=at, look=look, lens=cam.get("lens", 35))
     js = ASSEMBLE_JS.replace("__ASSETS__", json.dumps(
-        [{"asset": a["asset"], "at": [round(v, 4) for v in a["at"]]} for a in layout])).replace(
-        "__FRAME__", json.dumps(frame))
+        [{"name": slug(a["name"]), "asset": os.path.join(workdir, a["asset"]),
+          "loc": [round(v, 4) for v in a["loc"]], "rot": a["rot"]} for a in layout])).replace(
+        "__CAM__", json.dumps(cam_args))
     open(os.path.join(workdir, "assemble.js"), "w").write(js)
     os.makedirs(os.path.join(workdir, "out"), exist_ok=True)
     steps = ["ba session.reset --width 1280 --height 720",
              f"ba script.run --path assemble.js --root {workdir}",
              "ba session.save --path scene.blend",
-             "ba render.frame --path out/render.png --preset scene --attach none"]
-    env = dict(os.environ)
+             f"ba render.frame --path {os.path.join(workdir, 'out', 'render.png')} --preset scene --attach none"]
     for cmd in steps:
         t = time.time()
-        p = subprocess.run(cmd.split(), cwd=workdir, capture_output=True, text=True,
-                           timeout=900, env=env)
-        out = (p.stdout or "") + (p.stderr or "")
-        print(f"[build] {cmd[:52]:52s} {time.time() - t:6.1f}s exit {p.returncode} :: {out.strip()[-160:]}")
-        if p.returncode != 0:
+        pr = subprocess.run(cmd.split(), cwd=workdir, capture_output=True, text=True, timeout=900)
+        out = (pr.stdout or "") + (pr.stderr or "")
+        print(f"[build] {cmd[:52]:52s} {time.time() - t:6.1f}s exit {pr.returncode} :: {out.strip()[-140:]}")
+        if pr.returncode != 0:
             raise SystemExit("build step failed: " + cmd)
-    # scene.json from the glb files + layout
     objs = []
     for it in items:
-        if not it.get("asset"):
+        if not it.get("asset") or not it.get("bbox"):
             continue
         v, t, mats = glb_stats(os.path.join(workdir, it["asset"]))
         objs.append({"name": it["name"], "source": "shelf" if it["status"] == "shelf" else "modeled",
                      "shelf_id": it.get("pick") if it["status"] == "shelf" else None,
                      "url": _shelf_url(it["pick"]) if it["status"] == "shelf" else None,
                      "verts": v, "tris": t, "materials": mats, "asset": it["asset"],
-                     "at": [round(x, 3) for x in it.get("at", [0, 0, 0])]})
+                     "at": [round(x, 3) for x in it.get("target", [0, 0, 0])],
+                     "rot": it.get("rot") or 0.0})
     json.dump(objs, open(os.path.join(workdir, "scene.json"), "w"), indent=2)
-    report_md(workdir, items, objs, frame)
-    return objs
+    write_report(workdir, items, objs, frame, cam)
+    return objs, frame
 
 
 def _shelf_url(aid):
@@ -631,51 +677,129 @@ def _shelf_url(aid):
         return ""
 
 
-def report_md(workdir, items, objs, frame):
+def write_report(workdir, items, objs, frame, cam):
     tv = sum(o["verts"] for o in objs)
     tt = sum(o["tris"] for o in objs)
     sn = sum(1 for o in objs if o["source"] == "shelf")
     lines = ["# Scene report", "",
              f"- Objects: {len(objs)} ({sn} pulled from Shelf, {len(objs) - sn} modeled)",
              f"- Geometry: {tv} verts, {tt} tris",
-             f"- Camera: perspective, frame {frame}", "",
+             f"- Camera: perspective, lens {cam.get('lens', 35)} mm, az {cam['az']} el {cam['el']}",
+             f"- Frame: {frame}", "",
              "## Objects", "",
-             "| name | source | shelf id | url | verts | tris | materials |",
-             "| --- | --- | --- | --- | --- | --- | --- |"]
+             "| name | source | shelf id | url | verts | tris | materials | at (x,y,z) | rot |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for o in objs:
         lines.append(f"| {o['name']} | {o['source']} | {o.get('shelf_id') or ''} | "
                      f"{o.get('url') or ''} | {o['verts']} | {o['tris']} | "
-                     f"{', '.join(o['materials'])} |")
+                     f"{', '.join(o['materials'])} | {o['at']} | {o['rot']} |")
     lines += ["", "## Items", ""]
     for it in items:
         lines.append(f"- {it['name']} — pick: {it.get('pick')} — status: {it.get('status')}")
     open(os.path.join(workdir, "scene-report.md"), "w").write("\n".join(lines) + "\n")
 
 
-if __name__ == "__main__":
+REFINE_SYS = (
+    "You review a 3D render of a scene assembled from models. You get the image and a JSON list "
+    "of objects (name, size_m, position = [centre_x, centre_y, bottom_z] in metres, rot = degrees "
+    "around Z). Reply ONLY with JSON: "
+    '{"ok": true} ONLY when nothing overlaps or floats and every object sits correctly on its surface, or ' 
+    '{"ok": false, "notes": "one line", "fixes": [{"name": str, "dx": m, "dy": m, "dz": m, "rot": deg}], '
+    '"camera": {"az": deg, "el": deg, "mult": num}}. '
+    "Fix object intersections, items floating or sunk into what they sit on, items facing the wrong "
+    "way, the camera cropping, or a cluttered angle. Only send the deltas that are needed. Be "
+    "decisive: 2-3 review rounds is the budget."
+)
+
+
+def stage_refine(items, workdir, model, cam, max_rounds=3):
+    """Build -> render -> the relay model looks at it -> apply deltas -> repeat."""
+    objs = []
+    for rnd in range(max_rounds + 1):
+        objs, frame = stage_build(items, workdir, cam)
+        if rnd == max_rounds:
+            break
+        try:
+            from PIL import Image
+            im = Image.open(os.path.join(workdir, "out/render.png")).convert("RGB")
+            im.thumbnail((896, 896))
+            small = os.path.join(workdir, "out", "review.jpg")
+            im.save(small, "JPEG", quality=80)
+            b64 = "data:image/jpeg;base64," + base64.b64encode(open(small, "rb").read()).decode()
+        except Exception as e:
+            print("[refine] review image failed:", e)
+            break
+        stats = []
+        for it in items:
+            if not it.get("bbox"):
+                continue
+            lo, hi = it["bbox"]
+            stats.append({"name": it["name"], "source": it["status"],
+                          "size_m": [round(hi[k] - lo[k], 3) for k in range(3)],
+                          "position": [round(v, 3) for v in it["target"]],
+                          "rot": it.get("rot") or 0.0})
+        content = [{"type": "text", "text": "Scene: " + workdir.split("/")[-1] + "\nObjects:\n"
+                    + json.dumps(stats) + f"\nCamera: az {cam['az']} el {cam['el']} mult {cam['mult']}"},
+                   {"type": "image_url", "image_url": {"url": b64}}]
+        try:
+            ans = json_block(reply_text([{"role": "system", "content": REFINE_SYS},
+                                         {"role": "user", "content": content}], model=model, max_tokens=900))
+        except Exception as e:
+            print("[refine] review call failed:", e)
+            break
+        print(f"[refine] round {rnd}: ok={ans.get('ok')} notes={ans.get('notes', '')!r} "
+              f"fixes={len(ans.get('fixes') or [])} cam={ans.get('camera')}")
+        with open(os.path.join(workdir, "refine.log"), "a") as f:
+            f.write(json.dumps({"round": rnd, "stats": stats, "answer": ans}) + "\n")
+        if ans.get("ok"):
+            break
+        by = {slug(it["name"]): it for it in items}
+        applied = 0
+        for f in ans.get("fixes") or []:
+            it = by.get(slug(str(f.get("name", ""))))
+            if not it or not it.get("target"):
+                continue
+            it["target"] = [it["target"][0] + float(f.get("dx") or 0),
+                            it["target"][1] + float(f.get("dy") or 0),
+                            max(0.0, it["target"][2] + float(f.get("dz") or 0))]
+            if f.get("rot") is not None:
+                it["rot"] = float(it.get("rot") or 0) + float(f["rot"])
+            applied += 1
+        cm = ans.get("camera") or {}
+        for k in ("az", "el", "mult"):
+            if cm.get(k) is not None:
+                cam[k] = float(cm[k]) if k != "az" else float(cm[k])
+        json.dump(items, open(os.path.join(workdir, "shopping.json"), "w"), indent=2)
+        if applied == 0 and not cm:
+            break
+    return objs, frame
+
+
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("goal")
     ap.add_argument("--dir", default=os.getcwd())
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--stage", default="all")
+    ap.add_argument("--rounds", type=int, default=3)
     a = ap.parse_args()
     wd = os.path.abspath(a.dir)
     os.makedirs(wd, exist_ok=True)
     sp = os.path.join(wd, "shopping.json")
     t0 = time.time()
-    items = stage_list(a.goal, a.model, wd) if not os.path.exists(sp) or a.stage == "list" \
-        else json.load(open(sp))
+    items = json.load(open(sp)) if os.path.exists(sp) else stage_list(a.goal, a.model, wd)
     print("items:", [(i["name"], i["query"], i["place"]) for i in items])
-    cache = {}
-    items = stage_search(items, wd, cache)
+    items = stage_search(items, wd, {})
     print("candidates:", {i["name"]: len(i.get("cands") or []) for i in items})
     items = stage_pick(items, wd, a.model, a.goal)
     print("picks:", {i["name"]: i.get("pick") for i in items})
     items = stage_fetch(items, wd)
     print("fetched:", {i["name"]: i.get("status") for i in items})
-    if a.stage == "all":
-        items = stage_gaps(items, wd, a.model)
-        print("gaps:", {i["name"]: i.get("status") for i in items})
-        stage_build(items, wd)
-        print("built:", wd)
-    print(f"done in {time.time() - t0:.0f} s")
+    items = stage_gaps(items, wd, a.model)
+    print("gaps:", {i["name"]: i.get("status") for i in items})
+    cam = {"az": 55.0, "el": 24.0, "mult": 1.9, "lens": 35}
+    objs, frame = stage_refine(items, wd, a.model, cam, max_rounds=a.rounds)
+    print(f"built {len(objs)} objects in {time.time() - t0:.0f} s -> {wd}")
+
+
+if __name__ == "__main__":
+    main()
