@@ -17,8 +17,7 @@ import argparse, ctypes, json, os, shlex, subprocess, sys, time, urllib.error, u
 BASE = "https://api.guyscode.com/v1"
 ENV_FILE = os.path.expanduser("~/.hermes/.env")
 DEFAULT_TOOLS = ["sculta", "bob", "ba", "shelf", "python3", "ls", "cat", "mkdir", "cp", "mv", "unzip", "head"]
-OUTPUT_EXTS = {".stl", ".glb", ".gltf", ".fbx", ".blend", ".blend1", ".obj", ".usdz", ".step", ".stp",
-               ".3mf", ".png", ".jpg", ".jpeg", ".webp", ".exr", ".hdr", ".mp4"}
+RENDER_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".exr", ".hdr"}
 
 SYS = (
     "3D modelling agent on Linux. Use `run`: one command per call, no pipes, no redirects, "
@@ -34,7 +33,8 @@ CONTRACT = (
     "(`shelf find \"q\" -k model -n 8`, `shelf pull -o assets --res 1k <id>`); ph:, oga: and "
     "isrc: ids all pull real textured models, so model only what Shelf lacks. Pick models that "
     "look cohesive (same style and palette), and pull them before building. "
-    "2. Build the scene in ba. "
+    "2. Build the scene in ba; GPU is off in this sandbox, so render with CYCLES on CPU "
+    "(set the scene engine to CYCLES). "
     "3. Deliver scene.blend (editable) and out/render.png, both verified. "
     "4. Write scene.json: a JSON list of {name, source: \"shelf\" or \"modeled\", shelf_id, "
     "url, verts, tris, materials} for every object set in the saved scene, counts read from "
@@ -151,15 +151,21 @@ def child_env(workdir):
     scratch = os.path.join(workdir, ".harness")
     home = os.path.join(scratch, "home")
     tmp = os.path.join(scratch, "tmp")
+    run = os.path.join(scratch, "run")
     os.makedirs(home, exist_ok=True)
     os.makedirs(tmp, exist_ok=True)
+    os.makedirs(run, exist_ok=True)
+    os.chmod(run, 0o700)  # baku residency locks need a writable XDG_RUNTIME_DIR
     return {
         "PATH": "/usr/local/bin:/usr/bin:/bin:" + os.path.expanduser("~/.local/bin"),
-        "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp,
+        "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "XDG_RUNTIME_DIR": run,
         "XDG_CACHE_HOME": os.path.join(home, ".cache"),
         "XDG_CONFIG_HOME": os.path.join(home, ".config"),
         "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
         "SHELF_URL": "http://127.0.0.1:8041",
+        # baku's GPU admission lock needs a path the sandbox hides; CPU Cycles is the
+        # reliable path inside Landlock (EEVEE is unavailable without the GPU).
+        "BAKU_GPU": "false",
         "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TERM": "dumb",
     }
 
@@ -275,6 +281,19 @@ def shelf_pulls(cmds):
     return out
 
 
+def _shelf_url(aid):
+    """Look up the source page url for a shelf id (best effort, parent process)."""
+    try:
+        import urllib.parse
+        req = urllib.request.Request("http://127.0.0.1:8041/api/fileinfo/" +
+                                     urllib.parse.quote(aid, safe=""))
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.load(r)
+        return d.get("page_url") or ""
+    except Exception:
+        return ""
+
+
 def report(workdir, before, final, steps, model, goal, cmds, total_secs):
     after = snapshot(workdir)
     changed = sorted(((rel, after[rel][0]) for rel in after
@@ -286,7 +305,9 @@ def report(workdir, before, final, steps, model, goal, cmds, total_secs):
     for rel, size in changed:
         lines.append(f"  {size:>10}  {os.path.join(workdir, rel)}")
     claimed = "DONE" in (final or "").upper()
-    outputs = [r for r, _ in changed if os.path.splitext(r)[1].lower() in OUTPUT_EXTS]
+    changed_set = {r for r, _ in changed}
+    blend_ok = any(r.lower().endswith(".blend") for r in changed_set)
+    renders = [r for r in changed_set if os.path.splitext(r)[1].lower() in RENDER_EXTS]
     objects = []
     scene_json = os.path.join(workdir, "scene.json")
     if os.path.exists(scene_json):
@@ -295,18 +316,27 @@ def report(workdir, before, final, steps, model, goal, cmds, total_secs):
             objects = data if isinstance(data, list) else data.get("objects", [])
         except Exception as e:
             lines.append(f"WARNING: scene.json unreadable: {e}")
-    if claimed and outputs:
-        lines.append(f"DONE VERIFIED: {len(outputs)} output file(s)")
-        ok = True
-    elif claimed:
-        lines.append("WARNING: model said DONE but no model/render file was created")
+    for o in objects:
+        if o.get("source") == "shelf" and not o.get("url") and o.get("shelf_id"):
+            o["url"] = _shelf_url(o["shelf_id"]) or ""
+    polys = sum(int(o.get("tris") or 0) for o in objects if str(o.get("tris", "")).isdigit())
+    ok = claimed
+    if claimed and not blend_ok:
+        lines.append("WARNING: no .blend was written")
         ok = False
-    else:
-        lines.append("INCOMPLETE: model never replied DONE")
+    if claimed and not renders:
+        lines.append("WARNING: no render image was written")
         ok = False
     if claimed and not objects:
         lines.append("WARNING: no scene.json (object list with sources and poly counts)")
         ok = False
+    if claimed and objects and polys == 0:
+        lines.append("WARNING: scene.json has no polygon counts (all tris 0)")
+        ok = False
+    if claimed and ok:
+        lines.append(f"DONE VERIFIED: blend + {len(renders)} render(s), {len(objects)} objects")
+    elif not claimed:
+        lines.append("INCOMPLETE: model never replied DONE")
     meta = {"goal": goal, "model": model, "steps": steps, "done": ok,
             "seconds": round(total_secs, 1),
             "files": [{"path": os.path.join(workdir, r), "bytes": s} for r, s in changed]}
