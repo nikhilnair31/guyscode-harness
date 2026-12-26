@@ -277,12 +277,23 @@ def snapshot(root):
 
 
 def shelf_pulls(cmds):
-    out = []
+    """Shelf ids pulled during the run (direct `shelf pull` or inside a python helper)."""
+    import re
+    seen, out = set(), []
+    idd = re.compile(r"(?:isrc|ph|oga|os3d|nasa|godotlib):[A-Za-z0-9_.:-]+")
     for c in cmds:
         argv = c["argv"]
-        if len(argv) >= 2 and argv[0] == "shelf" and argv[1] == "pull":
-            out.append({"id": next((a for a in reversed(argv[2:]) if not a.startswith("-")), ""),
-                        "command": c["command"], "seconds": c["seconds"]})
+        direct = len(argv) >= 2 and argv[0] == "shelf" and argv[1] == "pull"
+        text = c["command"]
+        if not direct and not ("pull" in text and "shelf" in text):
+            continue
+        ids = [next((a for a in reversed(argv[2:]) if not a.startswith("-")), "")] if direct else []
+        ids += idd.findall(text)
+        for i in ids:
+            i = i.rstrip(".,;)\\'\"")
+            if i and i not in seen:
+                seen.add(i)
+                out.append({"id": i, "command": text, "seconds": c["seconds"]})
     return out
 
 
