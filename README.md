@@ -8,23 +8,37 @@ The harness is for 3D work. Hermes Agent (or you) writes the goal. The relay mod
 
 The relay sees only three things:
 
-1. A short fixed system prompt (~470 characters, in `SYS`).
+1. A short fixed system prompt (~500 characters, in `SYS`).
 2. Your goal text.
 3. The output of the commands it asked for.
 
 The relay does not see Hermes memory, the Hermes system prompt, Hermes tool schemas, or any other file.
 
-The model gets one tool: `run`. `run` takes one shell command and starts it inside the work directory.
+### Sandbox (kernel-enforced)
 
-- Commands must start with an allowed program (`--tools`, default: `sculta bob ba shelf python3 ls cat head mkdir cp mv unzip`).
-- Commands must not contain `..`, `~`, `$`, `/home`, or `/root`. The model stays inside the work directory.
-- Each command has a 600 s timeout. The tool output is cut at 4000 characters.
+Each command runs in a forked child that applies a [Landlock](https://landlock.io/) ruleset before `exec`. Landlock is unprivileged and cannot be undone by the process.
+
+| Access | Where |
+| --- | --- |
+| Read + write | the work directory only (plus `.harness/home` and `.harness/tmp`, which become `$HOME` and `$TMPDIR`) |
+| Read-only | `/usr /bin /sbin /lib* /etc /opt /proc /sys /run`, `/dev` (rw, for the GPU), `~/.local/bin`, `~/.local/share/sculta`, `~/.local/share/baku`, `~/Projects/shelf`, `~/.hermes/tools/python-*` |
+| Denied | everything else in `/home`, including `~/.hermes`, `~/Wiki`, `~/Projects`, other users' files |
+
+- TCP connect is restricted to port `8041` only (the local Shelf API). No other outbound network.
+- The child gets a clean environment: no `GUYSCODE_API_KEY`, no Hermes variables. The API key stays in the parent.
+- No shell. The command line is split with `shlex` into argv and exec'd directly, so `;`, `|`, `>`, `$()` are not interpreted.
+- argv[0] must be one of the allowed programs (`--tools`, default: `sculta bob ba shelf python3 ls cat head mkdir cp mv unzip`).
+- Any argument starting with `/` or `~`, or containing `..`, is refused before execution.
+- Each command has a 600 s timeout. Tool output is cut at 4000 characters.
+
+The harness refuses to run at all if Landlock is missing or older than ABI 4 (no TCP rule support).
 
 ## Requirements
 
+- Linux kernel with Landlock ABI 4+ (kernel 6.7+; this host: 6.17, ABI 7).
 - Python 3 (standard library only).
 - `GUYSCODE_API_KEY` in the environment, or a `GUYSCODE_API_KEY=` line in `~/.hermes/.env`.
-- Optional, for 3D work: `ba`, `sculta`, `bob`, `shelf` on `PATH`.
+- Optional, for 3D work: `ba`, `sculta`, `bob`, `shelf` on `PATH` (or `~/.local/bin`).
 
 ## Install
 
@@ -45,20 +59,30 @@ Flags:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--dir` | current directory | Work directory. Created when missing. All commands start here. |
+| `--dir` | current directory | Work directory. Created when missing. The only writable tree. |
 | `--steps` | 40 | Maximum model turns. |
 | `--model` | `gpt-6.3-astra` | Relay model. |
-| `--tools` | see above | Comma list of allowed command prefixes. |
-| `--quiet` | off | Print only the final line. |
+| `--tools` | see above | Comma list of allowed argv[0] names. |
+| `--quiet` | off | Print only the final line and the result block. |
 
-The harness prints each step, each command, and the start of its output. It ends with `FINAL:` and the model's last message. The model must reply `DONE` after it checks the output files.
+## Reading the result
+
+At the end the harness prints a manifest of every file created or changed in the work directory, largest first, then one of:
+
+- `DONE VERIFIED: n output file(s)` — the model replied `DONE` and at least one model/render file (`.stl .glb .gltf .fbx .blend .obj .usdz .step .3mf .png .jpg .exr .hdr .mp4`) was written.
+- `WARNING: model said DONE but no model/render file was created`.
+- `INCOMPLETE: model never replied DONE`.
+
+The same data goes to `<workdir>/.harness/manifest.json` (`goal`, `model`, `steps`, `done`, `files`). Exit code is `0` when verified, `2` otherwise.
 
 ## Known limits
 
-- **System prompt length.** The relay answers HTTP 503 when the system prompt is longer than about 700 characters and tools are attached. Keep `SYS` short. Put details in the goal.
+- **System prompt length.** The relay answers HTTP 503 when the system prompt is longer than about 700 characters and tools are attached. Keep `SYS` short; put details in the goal.
 - **Random 503.** The relay also returns 503 at random. `call()` retries 10 times with a 3 s to 20 s backoff.
-- **External files.** The model cannot leave the work directory by command. To reference a file outside it, run the tool from that directory or copy the file in.
-- **Baku paths.** `ba script file.js --root .` makes relative paths in the script work from the work directory. Without `--root .`, use an absolute path inside the script.
+- **External files.** To model from a file outside the work directory, copy it into the work directory first.
+- **Baku paths.** `ba script file.js --root .` makes relative paths in the script work from the work directory. Without `--root .`, use a path relative to the cwd inside the script.
+- **UDP is not restricted** by Landlock; only TCP connect/bind is. DNS lookups still work, nothing else.
+- **New toolchain paths.** If a tool is installed somewhere new, add that path to `_readable_paths()` or the sandbox blocks it.
 
 ## Files
 

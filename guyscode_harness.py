@@ -1,28 +1,158 @@
 #!/usr/bin/env python3
 """Isolated Guyscode harness — Hermes passes a goal, this drives the model.
 
-The relay sees ONLY: this system prompt, the goal, and the tool results it
-caused. No Hermes memory, no Hermes system prompt, no tool schemas from Hermes.
+Isolation:
+  * The relay sees ONLY: this system prompt, the goal, and its own tool output.
+  * Every command runs under a Landlock kernel sandbox: writable only inside the
+    work directory (plus its .harness/ scratch), read-only on system and tool
+    paths, /home unreadable outside the work directory, TCP connect allowed
+    only to the local shelf API (127.0.0.1:8041).
+  * No shell: the command line is split into argv and exec'd directly.
 
 usage: guysc "goal text" [--dir DIR] [--steps 40] [--model gpt-6.3-astra]
-                          [--tools sculta,bob,ba,shelf,python3,ls,cat,mkdir,cp,mv,unzip]
+                          [--tools sculta,bob,ba,shelf,python3,ls,cat,mkdir,cp,mv,unzip,head]
 """
-import argparse, json, os, subprocess, sys, time, urllib.error, urllib.request
+import argparse, ctypes, json, os, shlex, subprocess, sys, time, urllib.error, urllib.request
 
 BASE = "https://api.guyscode.com/v1"
 ENV_FILE = os.path.expanduser("~/.hermes/.env")
 DEFAULT_TOOLS = ["sculta", "bob", "ba", "shelf", "python3", "ls", "cat", "mkdir", "cp", "mv", "unzip", "head"]
+OUTPUT_EXTS = {".stl", ".glb", ".gltf", ".fbx", ".blend", ".blend1", ".obj", ".usdz", ".step", ".stp",
+               ".3mf", ".png", ".jpg", ".jpeg", ".webp", ".exr", ".hdr", ".mp4"}
 
 SYS = (
-    "3D modelling agent on Linux. Use `run`: one shell command per call, in cwd only. "
-    "CLIs: sculta (CAD pipe: parts, watertight checks, STL/GLB; `sculta spec`), "
-    "bob (renders; `bob spec`), ba (Baku, headless Blender 5.3, Psychoscript JS; `ba --help`, `ba guide`), "
-    "shelf (`shelf find \"q\" -k model -n 8`, `shelf pull -o assets --res 1k <id>`), "
-    "python3, ls, cat, head, mkdir, cp, mv, unzip. No paths outside cwd. "
-    "Verify the output files exist, then reply DONE + one-line summary."
+    "3D modelling agent on Linux. Use `run`: one command per call, no pipes, no redirects, "
+    "paths relative to cwd only. CLIs: sculta (CAD: `sculta spec`), bob (renders: `bob spec`), "
+    "ba (Baku headless Blender: `ba guide`), shelf (`shelf find \"q\" -k model -n 8`, "
+    "`shelf pull -o assets --res 1k <id>`), python3, ls, cat, head, mkdir, cp, mv, unzip. "
+    "Only the work directory is readable and writable. Verify the output files exist, "
+    "then reply DONE + one-line summary."
 )
 
+# ---------------------------------------------------------------- Landlock
+SYS_CREATE_RULESET, SYS_ADD_RULE, SYS_RESTRICT_SELF = 444, 445, 446
+RULE_PATH_BENEATH, RULE_NET_PORT = 1, 2
+PR_SET_NO_NEW_PRIVS = 38
+F_EXECUTE, F_WRITE_FILE, F_READ_FILE, F_READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+F_REMOVE_DIR, F_REMOVE_FILE, F_MAKE_CHAR, F_MAKE_DIR = 1 << 4, 1 << 5, 1 << 6, 1 << 7
+F_MAKE_REG, F_MAKE_SOCK, F_MAKE_FIFO, F_MAKE_BLOCK, F_MAKE_SYM = 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12
+F_REFER, F_TRUNCATE, F_IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15
+N_BIND_TCP, N_CONNECT_TCP = 1 << 0, 1 << 1
 
+ALLOWED_CONNECT_PORTS = [8041]  # local shelf service only
+
+
+class _PathBeneath(ctypes.Structure):
+    _pack_ = 1
+    _layout_ = "ms"
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+
+class _RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64)]
+
+
+class _NetPort(ctypes.Structure):
+    _pack_ = 1
+    _layout_ = "ms"
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+
+
+def _libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def landlock_abi():
+    r = _libc().syscall(SYS_CREATE_RULESET, None, 0, 1)  # LANDLOCK_CREATE_RULESET_VERSION
+    return r if r > 0 else 0
+
+
+def _fs_mask(abi):
+    m = (F_EXECUTE | F_WRITE_FILE | F_READ_FILE | F_READ_DIR | F_REMOVE_DIR | F_REMOVE_FILE |
+         F_MAKE_CHAR | F_MAKE_DIR | F_MAKE_REG | F_MAKE_SOCK | F_MAKE_FIFO | F_MAKE_BLOCK | F_MAKE_SYM)
+    if abi >= 2:
+        m |= F_REFER
+    if abi >= 3:
+        m |= F_TRUNCATE
+    if abi >= 5:
+        m |= F_IOCTL_DEV
+    return m
+
+
+def _readable_paths():
+    """Read-only paths: system runtime + the modelling toolchains. No other home data."""
+    import glob
+    home = os.path.expanduser("~")
+    paths = [
+        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
+        "/proc", "/sys", "/run",
+        home + "/.local/bin",
+        home + "/.local/share/sculta",
+        home + "/.local/share/baku",
+        home + "/Projects/shelf",
+    ]
+    # interpreters the tool venvs symlink to (shelf venv -> ~/.hermes/tools/python-3.14.*)
+    paths += sorted(glob.glob(home + "/.hermes/tools/python-*"))
+    return paths
+
+
+def apply_sandbox(workdir, abi):
+    """Run in the forked child, before exec. Confines the command with Landlock."""
+    libc = _libc()
+    fs_all = _fs_mask(abi)
+    net = abi >= 4
+    attr = _RulesetAttr(fs_all, (N_BIND_TCP | N_CONNECT_TCP) if net else 0)
+    fd = libc.syscall(SYS_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
+    rules = []
+    ro = (F_READ_FILE | F_READ_DIR | F_EXECUTE) & fs_all
+    for p in _readable_paths():
+        if os.path.exists(p):
+            rules.append((p, ro))
+    if os.path.exists("/dev"):
+        rules.append(("/dev", fs_all))  # GPU/device nodes need rw + ioctl
+    rules.append((workdir, fs_all))  # the only writable tree
+    for p, access in rules:
+        try:
+            pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)
+        except OSError:
+            continue
+        pb = _PathBeneath(access, pfd)
+        rc = libc.syscall(SYS_ADD_RULE, fd, RULE_PATH_BENEATH, ctypes.byref(pb), 0)
+        os.close(pfd)
+        if rc < 0:
+            raise OSError(ctypes.get_errno(), "landlock_add_rule failed for " + p)
+    if net:
+        for port in ALLOWED_CONNECT_PORTS:
+            np = _NetPort(N_CONNECT_TCP, port)
+            if libc.syscall(SYS_ADD_RULE, fd, RULE_NET_PORT, ctypes.byref(np), 0) < 0:
+                raise OSError(ctypes.get_errno(), "landlock_add_rule(net) failed")
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(NO_NEW_PRIVS) failed")
+    if libc.syscall(SYS_RESTRICT_SELF, fd, 0) != 0:
+        raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+    os.close(fd)
+
+
+def child_env(workdir):
+    scratch = os.path.join(workdir, ".harness")
+    home = os.path.join(scratch, "home")
+    tmp = os.path.join(scratch, "tmp")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(tmp, exist_ok=True)
+    return {
+        "PATH": "/usr/local/bin:/usr/bin:/bin:" + os.path.expanduser("~/.local/bin"),
+        "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp,
+        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+        "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+        "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+        "SHELF_URL": "http://127.0.0.1:8041",
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TERM": "dumb",
+    }
+
+
+# ---------------------------------------------------------------- relay API
 def api_key():
     k = os.environ.get("GUYSCODE_API_KEY")
     if k:
@@ -39,7 +169,7 @@ TOOLS = [{
     "type": "function",
     "function": {
         "name": "run",
-        "description": "Run one shell command in the work directory.",
+        "description": "Run one command in the work directory.",
         "parameters": {
             "type": "object",
             "properties": {"command": {"type": "string"}},
@@ -73,21 +203,84 @@ def call(messages, model):
     raise last
 
 
-def run_tool(cmd, workdir, allowed):
+# ---------------------------------------------------------------- execution
+def run_tool(cmd, workdir, allowed, abi):
     c = cmd.strip()
     if not c:
         return "REFUSED: empty command"
-    if not any(c == a or c.startswith(a + " ") for a in allowed):
-        return "REFUSED: command must start with one of: " + ", ".join(allowed)
-    for bad in ("..", "~", "$", "/home", "/root"):
-        if bad in c:
-            return f"REFUSED: no {bad!r} in commands (stay in the working directory)"
+    if abi <= 0:
+        return "REFUSED: landlock unavailable on this kernel — the sandbox must be on"
     try:
-        p = subprocess.run(c, shell=True, cwd=workdir, capture_output=True, text=True, timeout=600)
+        argv = shlex.split(c)
+    except ValueError as e:
+        return f"REFUSED: bad quoting: {e}"
+    if not argv:
+        return "REFUSED: empty command"
+    if argv[0] not in allowed:
+        return "REFUSED: command must start with one of: " + ", ".join(allowed)
+    for tok in argv[1:]:
+        if tok.startswith("/") or tok.startswith("~") or ".." in tok:
+            return "REFUSED: absolute paths and '..' are not allowed; stay in the work directory"
+    env = child_env(workdir)
+    try:
+        p = subprocess.run(argv, cwd=workdir, capture_output=True, text=True, timeout=600,
+                           env=env, start_new_session=True,
+                           preexec_fn=lambda: apply_sandbox(workdir, abi))
         out = (p.stdout or "") + (p.stderr or "")
         return (out[-4000:] or "(no output)") + f"\n[exit {p.returncode}]"
     except subprocess.TimeoutExpired:
         return "TIMEOUT after 600s"
+    except OSError as e:
+        return f"REFUSED: sandbox setup failed: {e}"
+
+
+# ---------------------------------------------------------------- results
+def snapshot(root):
+    out = {}
+    for base, dirs, files in os.walk(root):
+        if base == root:
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+        if os.path.basename(base) == ".harness":
+            dirs[:] = []
+            continue
+        for f in files:
+            p = os.path.join(base, f)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            out[os.path.relpath(p, root)] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def report(workdir, before, final, steps, model, goal):
+    after = snapshot(workdir)
+    changed = sorted(((rel, after[rel][0]) for rel in after
+                      if rel not in before or after[rel] != before[rel]),
+                     key=lambda x: -x[1])
+    lines = ["RESULT FILES (new or changed):"]
+    if not changed:
+        lines.append("  (none)")
+    for rel, size in changed:
+        lines.append(f"  {size:>10}  {os.path.join(workdir, rel)}")
+    claimed = "DONE" in (final or "").upper()
+    outputs = [r for r, _ in changed if os.path.splitext(r)[1].lower() in OUTPUT_EXTS]
+    if claimed and outputs:
+        lines.append(f"DONE VERIFIED: {len(outputs)} output file(s)")
+        ok = True
+    elif claimed:
+        lines.append("WARNING: model said DONE but no model/render file was created")
+        ok = False
+    else:
+        lines.append("INCOMPLETE: model never replied DONE")
+        ok = False
+    meta = {"goal": goal, "model": model, "steps": steps, "done": ok,
+            "files": [{"path": os.path.join(workdir, r), "bytes": s} for r, s in changed]}
+    os.makedirs(os.path.join(workdir, ".harness"), exist_ok=True)
+    with open(os.path.join(workdir, ".harness", "manifest.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    print("\n".join(lines))
+    return 0 if ok else 2
 
 
 def main():
@@ -101,10 +294,18 @@ def main():
     a = ap.parse_args()
     workdir = os.path.abspath(a.dir)
     os.makedirs(workdir, exist_ok=True)
+    abi = landlock_abi()
+    if abi <= 0:
+        sys.exit("landlock unavailable on this kernel; refusing to run unsandboxed")
+    if abi < 4:
+        sys.exit("landlock ABI < 4: no TCP restriction, refusing to run")
     allowed = [t.strip() for t in a.tools.split(",") if t.strip()]
+    before = snapshot(workdir)
     msgs = [{"role": "system", "content": SYS}, {"role": "user", "content": a.goal}]
     final = ""
+    steps = 0
     for step in range(a.steps):
+        steps = step + 1
         d = call(msgs, a.model)
         m = d["choices"][0]["message"]
         msgs.append(m)
@@ -113,7 +314,7 @@ def main():
         if not a.quiet:
             print(f"[{step}] {final[:180]} | calls={len(tcs)} | in={d.get('usage', {}).get('prompt_tokens')}")
         if not tcs:
-            if "DONE" in final:
+            if "DONE" in final.upper():
                 break
             msgs.append({"role": "user", "content": "Continue with the `run` tool, or reply DONE if finished."})
             continue
@@ -124,12 +325,12 @@ def main():
                 cmd = tc["function"]["arguments"]
             if not a.quiet:
                 print(f"    $ {cmd[:300]}")
-            res = run_tool(cmd, workdir, allowed)
+            res = run_tool(cmd, workdir, allowed, abi)
             if not a.quiet:
                 print("    -> " + res.replace("\n", " ")[:220])
             msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": res})
     print("FINAL:", final)
-    return 0
+    return report(workdir, before, final, steps, a.model, a.goal)
 
 
 if __name__ == "__main__":
