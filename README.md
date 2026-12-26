@@ -95,3 +95,19 @@ The harness also writes `<workdir>/scene-report.md`: the object table the model 
 ## License
 
 MIT
+
+
+## Shelfwright pipeline (Shelf-first)
+
+`~/.local/bin/shelfwright "goal" --dir DIR [--stage list|search|pick|fetch|all]`
+
+Layered build where the relay model only makes three creative calls:
+
+1. **list** — goal -> JSON shopping list (`name`, `query`, `place` = `floor` / `on:<item>` / `front:<item>`, `size_m`, `note`) -> `shopping.json`.
+2. **search** — harness queries Shelf (`/api/find`, kind=model), keeps ids whose file is `.glb`/`.gltf`, grabs `/api/thumb` previews.
+3. **pick** — previews are sent back to the relay model as images; it returns the index it wants (or `"model"` when nothing fits).
+4. **fetch** — harness downloads picks (`/api/download`), converts `.gltf` packs to a single `.glb` with `npx @gltf-transform/cli copy` (zips are flattened first).
+5. **gaps** — only for `"model"` items: a short relay loop writes a bob script, harness then runs `bob eval --out assets/<name>.glb` itself.
+6. **build** — deterministic: glb bounding boxes (glTF Y-up converted to Z-up), placement math (`at`), generated `assemble.js` imports every asset into ba and adds floor/lights/perspective camera, `ba session.save` -> `scene.blend`, Cycles CPU -> `out/render.png`, plus `scene.json` and `scene-report.md`.
+
+`--stack bob` on `guysc` runs the older one-shot sculta+bob contract instead (no Shelf, no .blend).
