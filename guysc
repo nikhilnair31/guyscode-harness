@@ -1,0 +1,3 @@
+#!/bin/sh
+# Isolated Guyscode agent harness. Hermes: guysc "goal" --dir DIR
+exec python3 "$HOME/.hermes/scripts/guyscode_harness.py" "$@"
