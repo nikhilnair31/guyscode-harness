@@ -450,6 +450,7 @@ def stage_layout(items, workdir):
                     continue
             it["bbox"] = [list(lo), list(hi)]
             it.setdefault("rot", 0.0)
+            it.setdefault("rot0", it["rot"])
             boxes[slug(it["name"])] = it
 
     def resolve(it, depth=0):
@@ -700,24 +701,67 @@ def write_report(workdir, items, objs, frame, cam):
 
 
 REFINE_SYS = (
-    "You review a 3D render of a scene assembled from models. You get the image and a JSON list "
-    "of objects (name, size_m, position = [centre_x, centre_y, bottom_z] in metres, rot = degrees "
-    "around Z). Reply ONLY with JSON: "
-    '{"ok": true} ONLY when nothing overlaps or floats and every object sits correctly on its surface, or ' 
-    '{"ok": false, "notes": "one line", "fixes": [{"name": str, "dx": m, "dy": m, "dz": m, "rot": deg}], '
+    "You review a 3D render of a scene assembled from models. You get the image, a JSON list of "
+    "objects (name, size_m, position = [centre_x, centre_y, bottom_z] metres, rot = degrees around "
+    "Z) and the count of overlapping pairs / floating items. Reply ONLY with JSON: "
+    '{"ok": true} ONLY when nothing overlaps or floats and every object sits where it belongs, or '
+    '{"ok": false, "notes": "one line", "fixes": [{"name": str, "dx": m, "dy": m, "rot": deg}], '
     '"camera": {"az": deg, "el": deg, "mult": num}}. '
-    "Fix object intersections, items floating or sunk into what they sit on, items facing the wrong "
-    "way, the camera cropping, or a cluttered angle. Only send the deltas that are needed. Be "
-    "decisive: 2-3 review rounds is the budget."
+    "Only horizontal moves and Z rotations are applied: dx,dy are clamped to +/-0.35 m per round, "
+    "rot snaps to 15 degrees and never drifts more than 45 degrees from the slot pose, height is "
+    "fixed by the slot. So move objects apart in x/y and turn them to face the camera; fix camera "
+    "az/el/mult to stop cropping or occlusion. Be decisive: 3 rounds is the budget."
 )
 
 
+def _footprint(it):
+    """World AABB (x0, x1, y0, y1, z0, z1) after Z rotation."""
+    (lo, hi), t = it["bbox"], it["target"]
+    w, d, h = hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]
+    th = math.radians(it.get("rot") or 0)
+    sw = abs(w * math.cos(th)) + abs(d * math.sin(th))
+    sd = abs(w * math.sin(th)) + abs(d * math.cos(th))
+    return (t[0] - sw / 2, t[0] + sw / 2, t[1] - sd / 2, t[1] + sd / 2, t[2], t[2] + h)
+
+
+def _defects(items):
+    """Deterministic quality score: (collisions, floating/sunk items)."""
+    live = [it for it in items if it.get("bbox") and it.get("target")]
+    cols = 0
+    eps = 0.01
+    for i in range(len(live)):
+        for j in range(i + 1, len(live)):
+            a, b = _footprint(live[i]), _footprint(live[j])
+            if (min(a[1], b[1]) - max(a[0], b[0]) > eps and
+                    min(a[3], b[3]) - max(a[2], b[2]) > eps and
+                    min(a[5], b[5]) - max(a[4], b[4]) > eps):
+                cols += 1
+    by = {slug(it["name"]): it for it in live}
+    floats = 0
+    for it in live:
+        kind, _, ref = (it.get("place") or "floor").partition(":")
+        if kind == "on" and slug(ref) in by:
+            p = by[slug(ref)]
+            want = p["target"][2] + (p["bbox"][1][2] - p["bbox"][0][2])
+            if abs(it["target"][2] - want) > 0.02:
+                floats += 1
+        elif it["target"][2] < -0.01:
+            floats += 1
+    return cols, floats
+
+
 def stage_refine(items, workdir, model, cam, max_rounds=3):
-    """Build -> render -> the relay model looks at it -> apply deltas -> repeat."""
-    objs = []
+    """Build -> render -> the relay model looks at it -> apply CLAMPED deltas -> repeat.
+    Keeps the best-scoring round and rebuilds it at the end."""
+    objs, frame = [], None
+    best = None  # (score, items_snapshot, cam_snapshot)
     for rnd in range(max_rounds + 1):
         objs, frame = stage_build(items, workdir, cam)
-        if rnd == max_rounds:
+        sc = _defects(items)
+        if best is None or sc < best[0]:
+            best = (sc, json.loads(json.dumps(items)), dict(cam))
+        print(f"[refine] round {rnd}: defects collisions={sc[0]} floating={sc[1]}")
+        if rnd == max_rounds or sc == (0, 0):
             break
         try:
             from PIL import Image
@@ -739,7 +783,8 @@ def stage_refine(items, workdir, model, cam, max_rounds=3):
                           "position": [round(v, 3) for v in it["target"]],
                           "rot": it.get("rot") or 0.0})
         content = [{"type": "text", "text": "Scene: " + workdir.split("/")[-1] + "\nObjects:\n"
-                    + json.dumps(stats) + f"\nCamera: az {cam['az']} el {cam['el']} mult {cam['mult']}"},
+                    + json.dumps(stats) + f"\nCamera: az {cam['az']} el {cam['el']} mult {cam['mult']}"
+                    + f"\nKnown defects: {sc[0]} overlapping pairs, {sc[1]} floating/sunk items"},
                    {"type": "image_url", "image_url": {"url": b64}}]
         try:
             ans = json_block(reply_text([{"role": "system", "content": REFINE_SYS},
@@ -747,10 +792,10 @@ def stage_refine(items, workdir, model, cam, max_rounds=3):
         except Exception as e:
             print("[refine] review call failed:", e)
             break
-        print(f"[refine] round {rnd}: ok={ans.get('ok')} notes={ans.get('notes', '')!r} "
+        print(f"[refine] answer: ok={ans.get('ok')} notes={ans.get('notes', '')!r} "
               f"fixes={len(ans.get('fixes') or [])} cam={ans.get('camera')}")
         with open(os.path.join(workdir, "refine.log"), "a") as f:
-            f.write(json.dumps({"round": rnd, "stats": stats, "answer": ans}) + "\n")
+            f.write(json.dumps({"round": rnd, "defects": sc, "stats": stats, "answer": ans}) + "\n")
         if ans.get("ok"):
             break
         by = {slug(it["name"]): it for it in items}
@@ -759,19 +804,36 @@ def stage_refine(items, workdir, model, cam, max_rounds=3):
             it = by.get(slug(str(f.get("name", ""))))
             if not it or not it.get("target"):
                 continue
-            it["target"] = [it["target"][0] + float(f.get("dx") or 0),
-                            it["target"][1] + float(f.get("dy") or 0),
-                            max(0.0, it["target"][2] + float(f.get("dz") or 0))]
-            if f.get("rot") is not None:
-                it["rot"] = float(it.get("rot") or 0) + float(f["rot"])
+            dx = max(-0.35, min(0.35, float(f.get("dx") or 0)))
+            dy = max(-0.35, min(0.35, float(f.get("dy") or 0)))
+            t = it["target"]
+            it["target"] = [t[0] + dx, t[1] + dy, t[2]]
+            # rotation: snap to 15 degrees, clamp, max 45 degrees total drift from the slot pose
+            if f.get("rot"):
+                d = max(-45.0, min(45.0, float(f["rot"])))
+                base = float(it.get("rot0", it.get("rot") or 0))
+                it["rot"] = max(base - 45.0, min(base + 45.0,
+                                                 round((float(it.get("rot") or 0) + d) / 15.0) * 15.0))
             applied += 1
         cm = ans.get("camera") or {}
-        for k in ("az", "el", "mult"):
-            if cm.get(k) is not None:
-                cam[k] = float(cm[k]) if k != "az" else float(cm[k])
+        if cm.get("az") is not None:
+            cam["az"] = float(cm["az"]) % 360
+        if cm.get("el") is not None:
+            cam["el"] = max(8.0, min(65.0, float(cm["el"])))
+        if cm.get("mult") is not None:
+            cam["mult"] = max(1.3, min(3.5, float(cm["mult"])))
         json.dump(items, open(os.path.join(workdir, "shopping.json"), "w"), indent=2)
         if applied == 0 and not cm:
             break
+    # rebuild the best round we saw if the last one was worse
+    if best and _defects(items) > best[0]:
+        items[:] = best[1]
+        cam.clear()
+        cam.update(best[2])
+        json.dump(items, open(os.path.join(workdir, "shopping.json"), "w"), indent=2)
+        print(f"[refine] restoring best round: defects={best[0]}")
+        objs, frame = stage_build(items, workdir, cam)
+    print(f"[refine] final defects={_defects(items)} cam={cam}")
     return objs, frame
 
 
