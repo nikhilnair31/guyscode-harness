@@ -31,8 +31,9 @@ CONTRACT = (
     "1. Write plan.md first: each object and size, the Shelf query and id to pull for it, "
     "parts to model from scratch, materials and textures. Search Shelf first "
     "(`shelf find \"q\" -k model -n 8`, `shelf pull -o assets --res 1k <id>`); ph:, oga: and "
-    "isrc: ids all pull real textured models, so model only what Shelf lacks. Pick models that "
-    "look cohesive (same style and palette), and pull them before building. "
+    "isrc: ids all pull real textured models, so model only what Shelf lacks. Check "
+    "`shelf fileinfo <id>` first: filename must end .glb/.gltf/.fbx (a .b3d source cannot be "
+    "used — pick the next id). Pick models that look cohesive, and pull them before building. "
     "2. Build the scene in ba; GPU is off in this sandbox, so render with CYCLES on CPU "
     "(set the scene engine to CYCLES). "
     "3. Deliver scene.blend (editable) and out/render.png, both verified. "
@@ -156,6 +157,10 @@ def child_env(workdir):
     os.makedirs(tmp, exist_ok=True)
     os.makedirs(run, exist_ok=True)
     os.chmod(run, 0o700)  # baku residency locks need a writable XDG_RUNTIME_DIR
+    cfgdir = os.path.join(os.path.dirname(run), "home", ".config", "baku")
+    os.makedirs(cfgdir, exist_ok=True)
+    with open(os.path.join(cfgdir, "config.json"), "w") as f:
+        json.dump({"gpu": False, "default_engine": "CYCLES", "cycles_device": "CPU"}, f)
     return {
         "PATH": "/usr/local/bin:/usr/bin:/bin:" + os.path.expanduser("~/.local/bin"),
         "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "XDG_RUNTIME_DIR": run,
