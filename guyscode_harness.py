@@ -31,10 +31,13 @@ CONTRACT = (
     "Standing contract for every job: "
     "1. Write plan.md first: each object and size, the Shelf query and id to pull for it, "
     "parts to model from scratch, materials and textures. Search Shelf first "
-    "(`shelf find \"q\" -k model -n 8`, `shelf pull -o assets --res 1k <id>`; ph: ids are "
-    "real models, isrc: ids are placeholder slabs), model from scratch only the gaps. "
+    "(`shelf find \"q\" -k model -n 8`, `shelf pull -o assets --res 1k <id>`); ph: and oga: "
+    "ids are real models, isrc: ids pull as placeholder notice slabs. Model only the gaps. "
     "2. Build the scene in ba. "
-    "3. Deliver scene.blend (editable) and out/render.png, both verified."
+    "3. Deliver scene.blend (editable) and out/render.png, both verified. "
+    "4. Write scene.json: a JSON list of {name, source: \"shelf\" or \"modeled\", shelf_id, "
+    "url, verts, tris, materials} for every object set in the saved scene, counts read from "
+    "Blender, not guessed."
 )
 
 # ---------------------------------------------------------------- Landlock
@@ -261,7 +264,17 @@ def snapshot(root):
     return out
 
 
-def report(workdir, before, final, steps, model, goal):
+def shelf_pulls(cmds):
+    out = []
+    for c in cmds:
+        argv = c["argv"]
+        if len(argv) >= 2 and argv[0] == "shelf" and argv[1] == "pull":
+            out.append({"id": next((a for a in reversed(argv[2:]) if not a.startswith("-")), ""),
+                        "command": c["command"], "seconds": c["seconds"]})
+    return out
+
+
+def report(workdir, before, final, steps, model, goal, cmds, total_secs):
     after = snapshot(workdir)
     changed = sorted(((rel, after[rel][0]) for rel in after
                       if rel not in before or after[rel] != before[rel]),
@@ -273,6 +286,14 @@ def report(workdir, before, final, steps, model, goal):
         lines.append(f"  {size:>10}  {os.path.join(workdir, rel)}")
     claimed = "DONE" in (final or "").upper()
     outputs = [r for r, _ in changed if os.path.splitext(r)[1].lower() in OUTPUT_EXTS]
+    objects = []
+    scene_json = os.path.join(workdir, "scene.json")
+    if os.path.exists(scene_json):
+        try:
+            data = json.load(open(scene_json, encoding="utf-8"))
+            objects = data if isinstance(data, list) else data.get("objects", [])
+        except Exception as e:
+            lines.append(f"WARNING: scene.json unreadable: {e}")
     if claimed and outputs:
         lines.append(f"DONE VERIFIED: {len(outputs)} output file(s)")
         ok = True
@@ -282,16 +303,58 @@ def report(workdir, before, final, steps, model, goal):
     else:
         lines.append("INCOMPLETE: model never replied DONE")
         ok = False
+    if claimed and not objects:
+        lines.append("WARNING: no scene.json (object list with sources and poly counts)")
+        ok = False
     meta = {"goal": goal, "model": model, "steps": steps, "done": ok,
+            "seconds": round(total_secs, 1),
             "files": [{"path": os.path.join(workdir, r), "bytes": s} for r, s in changed]}
     os.makedirs(os.path.join(workdir, ".harness"), exist_ok=True)
     with open(os.path.join(workdir, ".harness", "manifest.json"), "w") as f:
         json.dump(meta, f, indent=2)
+    rep = os.path.join(workdir, "scene-report.md")
+    with open(rep, "w", encoding="utf-8") as f:
+        f.write("# Scene report\n\n")
+        f.write(f"- Goal: {goal}\n- Model: {model}\n- Steps: {steps}\n")
+        f.write(f"- Wall time: {total_secs:.0f} s\n- Done: {ok}\n\n")
+        f.write("## Objects\n\n")
+        if objects:
+            f.write("| name | source | shelf id | url | verts | tris | materials |\n")
+            f.write("| --- | --- | --- | --- | --- | --- | --- |\n")
+            for o in objects:
+                mats = o.get("materials")
+                if isinstance(mats, list):
+                    mats = ", ".join(str(m) for m in mats)
+                f.write(f"| {o.get('name','')} | {o.get('source','')} | {o.get('shelf_id') or ''} | "
+                        f"{o.get('url') or ''} | {o.get('verts','')} | {o.get('tris','')} | {mats or ''} |\n")
+            tv = sum(int(o.get("verts") or 0) for o in objects if str(o.get("verts", "")).isdigit())
+            tt = sum(int(o.get("tris") or 0) for o in objects if str(o.get("tris", "")).isdigit())
+            shelf_n = sum(1 for o in objects if o.get("source") == "shelf")
+            f.write(f"\nTotals: {len(objects)} objects, {shelf_n} from Shelf, "
+                    f"{len(objects) - shelf_n} modeled, {tv} verts, {tt} tris\n")
+        else:
+            f.write("(none — no scene.json written)\n")
+        f.write("\n## Shelf pulls\n\n")
+        for s in shelf_pulls(cmds):
+            f.write(f"- {s['id']} ({s['seconds']:.1f} s) `{s['command']}`\n")
+        if not shelf_pulls(cmds):
+            f.write("(none)\n")
+        f.write("\n## Command timeline\n\n| step | seconds | command | exit |\n| --- | --- | --- | --- |\n")
+        for c in cmds:
+            f.write(f"| {c['step']} | {c['seconds']:.1f} | `{c['command'][:160]}` | {c['exit']} |\n")
+        f.write("\n## Files\n\n")
+        for r, s in changed:
+            f.write(f"- {s}  {os.path.join(workdir, r)}\n")
+        plan = os.path.join(workdir, "plan.md")
+        if os.path.exists(plan):
+            f.write("\n## plan.md\n\n```\n")
+            f.write(open(plan, encoding="utf-8", errors="replace").read()[:4000])
+            f.write("\n```\n")
+    if objects:
+        shelf_n = sum(1 for o in objects if o.get("source") == "shelf")
+        lines.append(f"OBJECTS: {len(objects)} ({shelf_n} shelf, {len(objects) - shelf_n} modeled)")
+    lines.append("REPORT: " + rep)
     print("\n".join(lines))
-    plan = os.path.join(workdir, "plan.md")
-    if os.path.exists(plan):
-        print("PLAN:")
-        print(open(plan, encoding="utf-8", errors="replace").read()[:2000])
     return 0 if ok else 2
 
 
@@ -312,6 +375,8 @@ def main():
     if abi < 4:
         sys.exit("landlock ABI < 4: no TCP restriction, refusing to run")
     allowed = [t.strip() for t in a.tools.split(",") if t.strip()]
+    ssh_t0 = time.time()
+    cmds = []
     before = snapshot(workdir)
     msgs = [{"role": "system", "content": SYS},
             {"role": "user", "content": CONTRACT},
@@ -339,12 +404,20 @@ def main():
                 cmd = tc["function"]["arguments"]
             if not a.quiet:
                 print(f"    $ {cmd[:300]}")
+            ts = time.time()
             res = run_tool(cmd, workdir, allowed, abi)
+            try:
+                argv = shlex.split(cmd)
+            except Exception:
+                argv = []
+            ex = res.rsplit("[exit ", 1)[-1].split("]")[0] if "[exit " in res else "-"
+            cmds.append({"step": step, "command": cmd, "argv": argv,
+                         "seconds": time.time() - ts, "exit": ex})
             if not a.quiet:
                 print("    -> " + res.replace("\n", " ")[:220])
             msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": res})
     print("FINAL:", final)
-    return report(workdir, before, final, steps, a.model, a.goal)
+    return report(workdir, before, final, steps, a.model, a.goal, cmds, time.time() - ssh_t0)
 
 
 if __name__ == "__main__":

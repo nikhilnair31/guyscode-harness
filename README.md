@@ -75,6 +75,8 @@ At the end the harness prints a manifest of every file created or changed in the
 
 The same data goes to `<workdir>/.harness/manifest.json` (`goal`, `model`, `steps`, `done`, `files`). Exit code is `0` when verified, `2` otherwise.
 
+The harness also writes `<workdir>/scene-report.md`: the object table the model wrote to `scene.json` (name, source `shelf`/`modeled`, shelf id, url, verts, tris, materials, totals), every `shelf pull` with its id and duration, a per-command timeline (step, seconds, exit), the file manifest, and `plan.md`. `DONE` without `scene.json` is a warning, not verified.
+
 ## Known limits
 
 - **System prompt length.** The relay answers HTTP 503 when the system prompt is longer than about 700 characters and tools are attached. Keep `SYS` short; put details in the goal.
