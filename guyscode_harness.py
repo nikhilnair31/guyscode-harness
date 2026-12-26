@@ -22,11 +22,19 @@ OUTPUT_EXTS = {".stl", ".glb", ".gltf", ".fbx", ".blend", ".blend1", ".obj", ".u
 
 SYS = (
     "3D modelling agent on Linux. Use `run`: one command per call, no pipes, no redirects, "
-    "paths relative to cwd only. CLIs: sculta (CAD: `sculta spec`), bob (renders: `bob spec`), "
-    "ba (Baku headless Blender: `ba guide`), shelf (`shelf find \"q\" -k model -n 8`, "
-    "`shelf pull -o assets --res 1k <id>`), python3, ls, cat, head, mkdir, cp, mv, unzip. "
-    "Only the work directory is readable and writable. First write plan.md: object list, "
-    "shelf search queries, scratch parts, materials. Then build. Verify outputs, reply DONE."
+    "cwd paths only. CLIs: sculta (`sculta spec`), bob (`bob spec`), ba (`ba guide`; "
+    "script.run is JavaScript), shelf, python3, ls, cat, head, mkdir, cp, mv, unzip. "
+    "The work dir is the only readable and writable path. Verify outputs, reply DONE."
+)
+
+CONTRACT = (
+    "Standing contract for every job: "
+    "1. Write plan.md first: each object and size, the Shelf query and id to pull for it, "
+    "parts to model from scratch, materials and textures. Search Shelf first "
+    "(`shelf find \"q\" -k model -n 8`, `shelf pull -o assets --res 1k <id>`; ph: ids are "
+    "real models, isrc: ids are placeholder slabs), model from scratch only the gaps. "
+    "2. Build the scene in ba. "
+    "3. Deliver scene.blend (editable) and out/render.png, both verified."
 )
 
 # ---------------------------------------------------------------- Landlock
@@ -305,7 +313,9 @@ def main():
         sys.exit("landlock ABI < 4: no TCP restriction, refusing to run")
     allowed = [t.strip() for t in a.tools.split(",") if t.strip()]
     before = snapshot(workdir)
-    msgs = [{"role": "system", "content": SYS}, {"role": "user", "content": a.goal}]
+    msgs = [{"role": "system", "content": SYS},
+            {"role": "user", "content": CONTRACT},
+            {"role": "user", "content": a.goal}]
     final = ""
     steps = 0
     for step in range(a.steps):
