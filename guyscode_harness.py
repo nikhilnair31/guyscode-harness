@@ -25,8 +25,8 @@ SYS = (
     "paths relative to cwd only. CLIs: sculta (CAD: `sculta spec`), bob (renders: `bob spec`), "
     "ba (Baku headless Blender: `ba guide`), shelf (`shelf find \"q\" -k model -n 8`, "
     "`shelf pull -o assets --res 1k <id>`), python3, ls, cat, head, mkdir, cp, mv, unzip. "
-    "Only the work directory is readable and writable. Verify the output files exist, "
-    "then reply DONE + one-line summary."
+    "Only the work directory is readable and writable. First write plan.md: object list, "
+    "shelf search queries, scratch parts, materials. Then build. Verify outputs, reply DONE."
 )
 
 # ---------------------------------------------------------------- Landlock
@@ -280,6 +280,10 @@ def report(workdir, before, final, steps, model, goal):
     with open(os.path.join(workdir, ".harness", "manifest.json"), "w") as f:
         json.dump(meta, f, indent=2)
     print("\n".join(lines))
+    plan = os.path.join(workdir, "plan.md")
+    if os.path.exists(plan):
+        print("PLAN:")
+        print(open(plan, encoding="utf-8", errors="replace").read()[:2000])
     return 0 if ok else 2
 
 
