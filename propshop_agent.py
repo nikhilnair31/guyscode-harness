@@ -214,10 +214,21 @@ def tool_plan(ctx, a):
 
 
 def tool_set_env(ctx, a):
+    prev = dict(ctx.env)
     for k in ("floor_texture", "sky_hdri"):
         if k in a and a[k] is not None:
             ctx.env[k] = a[k]
     ctx.env = ps.fetch_env(ctx.env, ctx.wd)
+    if ctx.env.get("floor_fetch_error"):
+        ctx.env["floor_texture"] = prev.get("floor_texture")
+        ctx.env["floor_maps"] = prev.get("floor_maps") or {}
+        ctx.env["floor_fetch_error"] = (ctx.env.get("floor_fetch_error", "") +
+                                        " (reverted to previous floor texture — pick another)")
+    if ctx.env.get("sky_fetch_error"):
+        ctx.env["sky_hdri"] = prev.get("sky_hdri")
+        ctx.env["sky_path"] = prev.get("sky_path")
+        ctx.env["sky_fetch_error"] = (ctx.env.get("sky_fetch_error", "") +
+                                      " (reverted to previous sky — pick another)")
     ctx.save()
     fm = ctx.env.get("floor_maps") or {}
     return (f"env: floor_texture={ctx.env.get('floor_texture')} maps={sorted(fm.keys())} "
@@ -284,6 +295,9 @@ def tool_build(ctx, a, engine="eevee", out="out/preview.png"):
         return "no fetched assets in plan — call fetch_assets()", []
     if ctx.previews >= 10:
         return "preview budget (10) used up — finalize or fix the plan without more previews", []
+    if (ctx.env.get("floor_texture") and not ctx.env.get("floor_maps")) or \
+            (ctx.env.get("sky_hdri") and not ctx.env.get("sky_path")):
+        ctx.env = ps.fetch_env(ctx.env, ctx.wd)
     obstacles = [it["name"] for it in ctx.plan if not it.get("asset")]
     try:
         objs, frame = ps.stage_build(items, ctx.wd, ctx.cam, ctx.env, engine=engine, out=out)
