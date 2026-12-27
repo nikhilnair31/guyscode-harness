@@ -8,7 +8,7 @@ scene.blend.  Only three places need the model; everything between is code.
 
 usage: propshop "goal" [--dir DIR] [--rounds 3] [--model gpt-6.3-astra]
 """
-import argparse, base64, hashlib, json, math, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, base64, importlib.util, hashlib, json, math, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
 
 SHELF = "http://127.0.0.1:8041"
 BASE = "https://api.guyscode.com/v1"
@@ -1007,10 +1007,8 @@ try {
   C.scene.view_settings.view_transform = "AgX";
   C.scene.view_settings.look = "AgX - Medium High Contrast";
 } catch (e) {}
-C.scene.render.engine = "CYCLES";
-C.scene.cycles.device = "CPU";
-C.scene.cycles.samples = 48;
-C.scene.cycles.use_denoising = true;
+C.scene.render.engine = "BLENDER_EEVEE";
+try { C.scene.eevee.taa_render_samples = 64; } catch (e) {}
 C.scene.render.resolution_x = 1280;
 C.scene.render.resolution_y = 720;
 C.scene.render.resolution_percentage = 100;
@@ -1124,6 +1122,8 @@ def run_qa(items, workdir, env, cam, out_png):
                 "env_errors": [v for k, v in env.items() if k.endswith("_fetch_error")]},
         "camera": dict(cam),
         "render": render,
+        "objects": [{"name": it["name"], "count": len(it.get("_instances") or []),
+                     "size_m": it.get("size_real")} for it in items if it.get("bbox")],
     }
     json.dump(qa, open(os.path.join(workdir, "qa.json"), "w"), indent=2)
     return qa
@@ -1148,10 +1148,12 @@ def stage_build(items, workdir, cam, env, engine="cycles", out="out/render.png")
     open(os.path.join(workdir, "assemble.js"), "w").write(js)
     os.makedirs(os.path.join(workdir, "out"), exist_ok=True)
     outp = os.path.join(workdir, out)
-    if engine == "cycles":
-        render_cmd = (f"ba render.frame --path {outp} --preset scene --engine CYCLES --attach none")
+    if engine in ("cycles", "final"):
+        render_cmd = (f"ba render.frame --path {outp} --preset eevee_fast --width 1280 "
+                      f"--height 720 --samples 16 --attach none")
     else:
-        render_cmd = (f"ba render.frame --path {outp} --preset eevee_fast --attach none")
+        render_cmd = (f"ba render.frame --path {outp} --preset eevee_fast --width 800 "
+                      f"--height 450 --samples 8 --attach none")
     steps = ["ba session.reset --width 1280 --height 720",
              f"ba script.run --path assemble.js --root {workdir}",
              "ba session.save --path scene.blend",
@@ -1169,8 +1171,8 @@ def stage_build(items, workdir, cam, env, engine="cycles", out="out/render.png")
             continue
         v, t, mats = glb_stats(os.path.join(workdir, it["asset"]))
         objs.append({"name": it["name"], "source": "shelf" if it["status"] == "shelf" else "modeled",
-                     "shelf_id": it.get("pick") if it["status"] == "shelf" else None,
-                     "url": _shelf_url(it["pick"]) if it["status"] == "shelf" else None,
+                     "shelf_id": (it.get("pick") or it.get("id")) if it["status"] == "shelf" else None,
+                     "url": _shelf_url(it.get("pick") or it.get("id")) if it["status"] == "shelf" else None,
                      "count": len(it.get("_instances") or []),
                      "verts": v, "tris": t, "materials": mats, "asset": it["asset"],
                      "at": [round(x, 3) for x in (it.get("target") or [0, 0, 0])],
@@ -1210,7 +1212,7 @@ def write_report(workdir, items, objs, frame, cam, env, engine):
                      f"{o.get('url') or ''} | {o['verts']} | {o['tris']} | {', '.join(o['materials'])} |")
     lines += ["", "## Items", ""]
     for it in items:
-        lines.append(f"- {it['name']} x{it.get('count', 1)} — pick: {it.get('pick')} — status: {it.get('status')}")
+        lines.append(f"- {it['name']} x{it.get('count', 1)} — pick: {it.get('pick') or it.get('id')} — status: {it.get('status')}")
     open(os.path.join(workdir, "scene-report.md"), "w").write("\n".join(lines) + "\n")
 
 
@@ -1431,5 +1433,20 @@ def main():
           f" | blend={os.path.getsize(os.path.join(wd, 'scene.blend')) // 1048576} MB")
 
 
+def _cli():
+    """Default: agent mode (relay model drives Shelf + EEVEE studio).  --classic = old pipeline."""
+    if "--agent" in sys.argv or "--classic" not in sys.argv:
+        sys.argv = [x for x in sys.argv if x not in ("--agent", "--classic")]
+        spec = importlib.util.spec_from_file_location(
+            "propshop_agent", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                           "propshop_agent.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.main()
+    else:
+        sys.argv = [x for x in sys.argv if x != "--classic"]
+        main()
+
+
 if __name__ == "__main__":
-    main()
+    _cli()
